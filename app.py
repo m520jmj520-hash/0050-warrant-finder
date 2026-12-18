@@ -220,11 +220,13 @@ def fetch_api(url):
 
 def normalize_key(value):
 
-    return re.sub(
-        r"[\\s_\\-/().]+",
-        "",
-        str(value)
-    ).casefold()
+    text = str(value).casefold()
+
+    return "".join(
+        char
+        for char in text
+        if char not in " _-/()."
+    )
 
 
 # ==========================================
