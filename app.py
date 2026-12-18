@@ -3,162 +3,288 @@ import streamlit as st
 import pandas as pd
 import requests
 from datetime import date
+from io import BytesIO
 
-st.set_page_config(page_title="0050 新掛牌權證查詢器", layout="wide")
+st.set_page_config(
+    page_title="0050 新掛牌權證查詢器",
+    page_icon="📊",
+    layout="wide"
+)
 
 st.title("0050 新掛牌權證查詢器")
 st.caption("查詢指定日期正式掛牌、名稱以「台灣50」開頭的認購／認售權證")
 
-target_date = st.date_input("選擇正式掛牌日期", value=date.today())
-date_yyyymmdd = target_date.strftime("%Y%m%d")
-date_yyyymmdd_dash = target_date.strftime("%Y/%m/%d")
+st.info(
+    "篩選條件：權證名稱以「台灣50」開頭；"
+    "必須符合正式掛牌日期；同時查詢上市及上櫃市場。"
+)
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Accept": "application/json,text/csv,*/*"
-}
+target_date = st.date_input(
+    "選擇正式掛牌日期",
+    value=date.today()
+)
 
-def fetch_json(url):
-    r = requests.get(url, headers=HEADERS, timeout=25)
-    r.raise_for_status()
-    return r.json()
+target_ymd = target_date.strftime("%Y%m%d")
+
+st.divider()
+
+def get_json(url):
+    response = requests.get(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json"
+        },
+        timeout=30
+    )
+    response.raise_for_status()
+    return response.json()
 
 def normalize_date(value):
     if value is None:
         return ""
-    s = str(value).strip().replace("/", "").replace("-", "")
+
+    s = str(value).strip()
+    s = s.replace("/", "").replace("-", "")
+
     if s.endswith(".0"):
         s = s[:-2]
+
     if len(s) == 7 and s.isdigit():
         return str(int(s[:3]) + 1911) + s[3:]
+
     if len(s) >= 8 and s[:8].isdigit():
         return s[:8]
+
     return s
 
-def find_col(df, candidates):
-    for c in candidates:
-        if c in df.columns:
-            return c
+def find_column(df, candidates):
+    for col in candidates:
+        if col in df.columns:
+            return col
     return None
 
-st.write(f"查詢日期：**{target_date}**")
-if st.button("查詢當日新掛牌台灣50權證", type="primary"):
+def make_result(market, row, columns):
+    def value(key):
+        col = columns.get(key)
+        return row.get(col, "") if col else ""
+
+    return {
+        "市場": market,
+        "權證代號": value("code"),
+        "權證名稱": value("name"),
+        "認購／認售": value("type"),
+        "標的代號": value("underlying"),
+        "履約價": value("strike"),
+        "執行比例": value("ratio"),
+        "到期日": value("expiry"),
+        "發行商": value("issuer"),
+        "正式掛牌日": value("listed")
+    }
+
+if st.button("查詢當日新掛牌台灣50權證", type="primary", use_container_width=True):
+
+    progress = st.progress(0)
+    status = st.empty()
+
+    source_status = st.container()
+    diagnostics = st.expander("展開原始欄位診斷（排錯用）")
+
     results = []
     errors = []
+    diagnostics_data = {}
 
-    # 上櫃市場：使用官方 OpenAPI
+    # =========================
+    # 第一階段：上市市場
+    # =========================
+
+    status.info("正在讀取證交所上市權證資料...")
+    progress.progress(10)
+
     try:
-        url = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue"
-        data = fetch_json(url)
+        # 這是上市權證基本資料，不含正式上市日期
+        url = "https://openapi.twse.com.tw/v1/opendata/t187ap37_L"
+        data = get_json(url)
         df = pd.DataFrame(data)
 
-        name_col = find_col(df, ["Name", "權證名稱", "權證中文名稱"])
-        date_col = find_col(df, ["ListedDate", "上櫃日期", "掛牌日期"])
-        code_col = find_col(df, ["Code", "權證代號", "代號"])
-        type_col = find_col(df, ["Type", "權證類型", "認購售"])
-        underlying_col = find_col(df, ["UnderlyingStockCode", "標的證券代號", "標的代號"])
-        strike_col = find_col(df, ["LatestExercisePrice", "最新履約價格", "最新履約價"])
-        ratio_col = find_col(df, ["LatestExerciseRatio", "最新ExerciseRatio", "最新行使比例"])
-        expiry_col = find_col(df, ["ExpiryDate", "到期日", "到期(履約截止)日期"])
-        issuer_col = find_col(df, ["IssuerName", "發行人名稱", "發行人"])
+        diagnostics_data["上市市場欄位"] = list(df.columns)
 
-        if not name_col or not date_col:
-            raise ValueError(f"找不到名稱或掛牌日期欄位，實際欄位：{list(df.columns)}")
+        name_col = find_column(
+            df, ["權證簡稱", "權證名稱"]
+        )
 
-        df["_date"] = df[date_col].apply(normalize_date)
-        mask = (
+        # 不使用出表日期、發行日期替代上市日期
+        listed_col = find_column(
+            df, ["上市日期", "正式上市日期"]
+        )
+
+        if not name_col:
+            raise ValueError("找不到權證名稱欄位")
+
+        if not listed_col:
+            raise ValueError(
+                "證交所免費基本資料沒有正式上市日期欄位。"
+                "不能用出表日期或發行日期代替。"
+            )
+
+        df["_listed"] = df[listed_col].apply(normalize_date)
+
+        selected = df[
             df[name_col].astype(str).str.startswith("台灣50")
-            & (df["_date"] == date_yyyymmdd)
-        )
-        selected = df[mask].copy()
-
-        for _, row in selected.iterrows():
-            results.append({
-                "市場": "上櫃",
-                "權證代號": row.get(code_col, "") if code_col else "",
-                "權證名稱": row.get(name_col, ""),
-                "認購／認售": row.get(type_col, "") if type_col else "",
-                "標的代號": row.get(underlying_col, "") if underlying_col else "",
-                "履約價": row.get(strike_col, "") if strike_col else "",
-                "執行比例": row.get(ratio_col, "") if ratio_col else "",
-                "到期日": row.get(expiry_col, "") if expiry_col else "",
-                "發行商": row.get(issuer_col, "") if issuer_col else "",
-                "掛牌日期": row.get(date_col, "")
-            })
-
-        st.success(f"上櫃資料取得成功：符合 {len(selected)} 檔")
-
-    except Exception as e:
-        errors.append(f"上櫃市場：{type(e).__name__}: {e}")
-
-    # 上市市場：此處不以權證基本資料或發行日期冒充上市日期
-    try:
-        url = (
-            "https://www.twse.com.tw/rwd/zh/warrant/stock"
-            f"?date={date_yyyymmdd}&response=json"
-        )
-        data = fetch_json(url)
-
-        if not isinstance(data, dict) or "data" not in data or "fields" not in data:
-            raise ValueError("證交所回傳格式不是預期的每日權證彙總資料")
-
-        twse_df = pd.DataFrame(data["data"], columns=data["fields"])
-
-        name_col = find_col(twse_df, ["權證簡稱", "權證名稱"])
-        date_col = find_col(twse_df, ["上市日期"])
-        code_col = find_col(twse_df, ["權證代號"])
-        type_col = find_col(twse_df, ["權證類型"])
-        underlying_col = find_col(twse_df, ["標的代號"])
-        strike_col = find_col(twse_df, ["履約價格(元)/點數", "履約價格", "履約價"])
-        ratio_col = find_col(twse_df, ["行使比例"])
-        expiry_col = find_col(twse_df, ["履約截止日", "到期日"])
-
-        if not name_col or not date_col:
-            raise ValueError(f"上市資料缺少必要欄位：{list(twse_df.columns)}")
-
-        twse_df["_date"] = twse_df[date_col].apply(normalize_date)
-        selected = twse_df[
-            twse_df[name_col].astype(str).str.startswith("台灣50")
-            & (twse_df["_date"] == date_yyyymmdd)
+            & (df["_listed"] == target_ymd)
         ]
 
-        for _, row in selected.iterrows():
-            results.append({
-                "市場": "上市",
-                "權證代號": row.get(code_col, "") if code_col else "",
-                "權證名稱": row.get(name_col, ""),
-                "認購／認售": row.get(type_col, "") if type_col else "",
-                "標的代號": row.get(underlying_col, "") if underlying_col else "",
-                "履約價": row.get(strike_col, "") if strike_col else "",
-                "執行比例": row.get(ratio_col, "") if ratio_col else "",
-                "到期日": row.get(expiry_col, "") if expiry_col else "",
-                "發行商": "",
-                "掛牌日期": row.get(date_col, "")
-            })
+        columns = {
+            "code": find_column(df, ["權證代號"]),
+            "name": name_col,
+            "type": find_column(df, ["權證類型"]),
+            "underlying": find_column(df, ["標的證券/指數"]),
+            "strike": find_column(df, ["最新履約價格(元)/履約指數"]),
+            "ratio": find_column(df, ["最新標的履約配發數量(每仟單位權證)"]),
+            "expiry": find_column(df, ["履約截止日"]),
+            "issuer": None,
+            "listed": listed_col
+        }
 
-        st.success(f"上市資料取得成功：符合 {len(selected)} 檔")
+        for _, row in selected.iterrows():
+            results.append(make_result("上市", row, columns))
+
+        diagnostics_data["上市符合筆數"] = len(selected)
+        diagnostics_data["上市原始資料筆數"] = len(df)
 
     except Exception as e:
-        errors.append(f"上市市場：{type(e).__name__}: {e}")
+        errors.append("上市市場：" + repr(e))
+        diagnostics_data["上市錯誤"] = repr(e)
+
+    progress.progress(45)
+
+    # =========================
+    # 第二階段：上櫃市場
+    # =========================
+
+    status.info("正在讀取櫃買中心上櫃權證資料...")
+
+    try:
+        url = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue"
+        data = get_json(url)
+        df = pd.DataFrame(data)
+
+        diagnostics_data["上櫃市場欄位"] = list(df.columns)
+
+        name_col = find_column(df, ["Name"])
+        listed_col = find_column(df, ["ListedDate"])
+
+        if not name_col:
+            raise ValueError("找不到 Name 欄位")
+
+        if not listed_col:
+            raise ValueError("找不到 ListedDate 正式掛牌日期欄位")
+
+        df["_listed"] = df[listed_col].apply(normalize_date)
+
+        selected = df[
+            df[name_col].astype(str).str.startswith("台灣50")
+            & (df["_listed"] == target_ymd)
+        ]
+
+        columns = {
+            "code": find_column(df, ["Code"]),
+            "name": name_col,
+            "type": find_column(df, ["Type"]),
+            "underlying": find_column(df, ["UnderlyingStockCode"]),
+            "strike": find_column(df, ["LatestExercisePrice"]),
+            "ratio": find_column(df, ["LatestExerciseRatio"]),
+            "expiry": find_column(df, ["ExpiryDate"]),
+            "issuer": find_column(df, ["IssuerName"]),
+            "listed": listed_col
+        }
+
+        for _, row in selected.iterrows():
+            results.append(make_result("上櫃", row, columns))
+
+        diagnostics_data["上櫃符合筆數"] = len(selected)
+        diagnostics_data["上櫃原始資料筆數"] = len(df)
+
+    except Exception as e:
+        errors.append("上櫃市場：" + repr(e))
+        diagnostics_data["上櫃錯誤"] = repr(e)
+
+    progress.progress(80)
+    status.info("正在整理查詢結果...")
+
+    # =========================
+    # 第三階段：結果整理
+    # =========================
+
+    result_df = pd.DataFrame(results)
+
+    with source_status:
+        st.subheader("資料來源狀態")
+
+        if "上市錯誤" not in diagnostics_data:
+            st.success(
+                f"上市：查詢成功，符合 {diagnostics_data.get('上市符合筆數', 0)} 筆"
+            )
+        else:
+            st.error("上市：無法確認正式掛牌日期")
+            st.caption(diagnostics_data["上市錯誤"])
+
+        if "上櫃錯誤" not in diagnostics_data:
+            st.success(
+                f"上櫃：取得 {diagnostics_data.get('上櫃原始資料筆數', 0):,} 筆，"
+                f"符合 {diagnostics_data.get('上櫃符合筆數', 0)} 筆"
+            )
+        else:
+            st.error("上櫃：查詢失敗")
+            st.caption(diagnostics_data["上櫃錯誤"])
+
+    progress.progress(95)
 
     st.divider()
-    st.subheader("查詢結果")
+    st.header(f"查詢日期：{target_date}")
 
-    if results:
-        result_df = pd.DataFrame(results)
-        result_df = result_df.sort_values(["市場", "權證代號"])
-        st.success(f"找到 {len(result_df)} 檔當日新掛牌台灣50權證")
-        st.dataframe(result_df, use_container_width=True, hide_index=True)
+    if not result_df.empty:
+        st.success(f"目前找到 {len(result_df)} 檔符合條件的權證")
+
+        st.dataframe(
+            result_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        csv = result_df.to_csv(
+            index=False,
+            encoding="utf-8-sig"
+        )
+
         st.download_button(
             "下載 CSV",
-            result_df.to_csv(index=False, encoding="utf-8-sig"),
-            file_name=f"0050新掛牌權證_{date_yyyymmdd}.csv",
-            mime="text/csv"
+            data=csv,
+            file_name=f"0050新掛牌權證_{target_ymd}.csv",
+            mime="text/csv",
+            use_container_width=True
         )
+
     elif not errors:
         st.info("兩個市場均查詢成功，但當日沒有符合條件的權證。")
 
-    if errors:
-        st.error("以下市場查詢未能確認，不能把結果當成全市場完整清單：")
-        for err in errors:
-            st.write("• " + err)
+    else:
+        st.warning(
+            "至少一個市場無法確認，這次結果不能視為全市場完整清單。"
+        )
+
+    with diagnostics:
+        st.subheader("原始資料診斷")
+        for key, value in diagnostics_data.items():
+            st.write(f"**{key}**")
+            st.write(value)
+
+        st.subheader("錯誤明細")
+        if errors:
+            for error in errors:
+                st.code(error)
+        else:
+            st.success("沒有查詢錯誤")
+
+    progress.progress(100)
+    status.success("查詢流程結束。")
