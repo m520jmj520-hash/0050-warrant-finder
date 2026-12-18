@@ -1,457 +1,1046 @@
+import re
+from datetime import date
 
-import streamlit as st
 import pandas as pd
 import requests
-import json
-import re
-import time
-from datetime import date, datetime, timedelta
+import streamlit as st
+
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 
 # ==========================================
-# 0050 新掛牌權證查詢器
+# 官方 API
+# ==========================================
+
+TWSE_API = (
+    "https://openapi.twse.com.tw/"
+    "v1/opendata/t187ap37_L"
+)
+
+TPEX_API = (
+    "https://www.tpex.org.tw/"
+    "openapi/v1/tpex_warrant_issue"
+)
+
+
+# ==========================================
+# 頁面設定
 # ==========================================
 
 st.set_page_config(
     page_title="0050 新掛牌權證查詢器",
-    page_icon="📊",
+    page_icon="🔎",
     layout="wide"
 )
 
-st.title("0050 新掛牌權證查詢器")
-st.caption("查詢指定日期正式新掛牌、名稱以「台灣50」開頭的認購／認售權證")
-
-st.markdown("""
-**查詢規則**
-- 上市：比較指定日與前一交易日的權證代號，找出當日首次出現的權證。
-- 上櫃：使用櫃買中心官方 `ListedDate` 掛牌日期欄位。
-- 名稱必須以「台灣50」開頭。
-- 不使用發行日代替掛牌日，也不使用指定測試權證。
-""")
 
 # ==========================================
-# 共用設定
+# 深色介面
 # ==========================================
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Accept": "application/json,text/plain,*/*"
-}
-
-TIMEOUT = 25
-
-def clean_text(value):
-    if value is None:
-        return ""
-    return str(value).strip().replace("\u3000", "")
-
-def normalize_date(value):
-    """將日期轉為 YYYYMMDD"""
-    s = clean_text(value)
-    if not s:
-        return ""
-
-    s = re.sub(r"[^0-9]", "", s)
-
-    if len(s) == 7:
-        # 民國年日期
-        s = str(int(s[:3]) + 1911) + s[3:]
-
-    if len(s) >= 8:
-        return s[:8]
-
-    return ""
-
-def is_taiwan50(name):
-    name = clean_text(name)
-    return name.startswith("台灣50")
-
-def is_warrant_type(value):
-    value = clean_text(value)
-    return any(x in value for x in ["認購", "認售", "購", "售", "Call", "Put"])
-
-def progress(percent, message):
-    percent = max(0, min(100, int(percent)))
-    st.markdown(f"### {percent}%｜{message}")
-    st.progress(percent / 100)
-
-def request_json(url, params=None):
-    response = requests.get(
-        url,
-        params=params,
-        headers=HEADERS,
-        timeout=TIMEOUT
-    )
-    response.raise_for_status()
-
-    text = response.text.strip()
-
-    if not text:
-        raise ValueError("官方來源回傳空白內容")
-
-    try:
-        return response.json()
-    except Exception:
-        raise ValueError(
-            "官方來源沒有回傳 JSON。"
-            "可能是網站限制、資料尚未更新或 API 格式變更。"
-        )
-
-# ==========================================
-# 上市市場：抓指定日期權證行情
-# ==========================================
-
-def get_twse_warrant_codes(query_date):
+st.markdown(
     """
-    證交所上市權證每日收盤行情彙總表。
-    透過每日資料取得當日權證代號及名稱。
-    """
+    <style>
 
-    url = "https://www.twse.com.tw/rwd/zh/afterTrading/WRTAVOL"
+    .stApp {
+        background-color: #0b1220;
+        color: #e2e8f0;
+    }
 
-    data = request_json(
-        url,
-        params={
-            "date": query_date,
-            "response": "json"
+    .block-container {
+        max-width: 1150px;
+        padding-top: 1.5rem;
+    }
+
+    [data-testid="stMetric"] {
+        background-color: #172338;
+        border: 1px solid #34445d;
+        border-radius: 12px;
+        padding: 12px;
+    }
+
+    @media (max-width: 600px) {
+
+        .block-container {
+            padding: 1rem 0.7rem;
         }
-    )
 
-    rows = []
+        .stDataFrame {
+            font-size: 12px;
+        }
 
-    # TWSE 回傳可能包含多個 tables
-    tables = data.get("tables", [])
+    }
 
-    for table in tables:
-        fields = table.get("fields", [])
-        records = table.get("data", [])
-
-        if not fields or not records:
-            continue
-
-        field_text = "".join(str(x) for x in fields)
-
-        if "權證代號" not in field_text:
-            continue
-
-        code_index = None
-        name_index = None
-
-        for i, field in enumerate(fields):
-            f = clean_text(field)
-
-            if "權證代號" in f:
-                code_index = i
-
-            if "權證名稱" in f or "權證簡稱" in f:
-                name_index = i
-
-        if code_index is None:
-            continue
-
-        for row in records:
-            if len(row) <= code_index:
-                continue
-
-            code = clean_text(row[code_index])
-
-            name = ""
-            if name_index is not None and len(row) > name_index:
-                name = clean_text(row[name_index])
-
-            if code:
-                rows.append({
-                    "權證代號": code,
-                    "權證名稱": name
-                })
-
-    # 部分版本可能使用 data 欄位
-    if not rows and isinstance(data.get("data"), list):
-        fields = data.get("fields", [])
-
-        if fields:
-            code_index = None
-            name_index = None
-
-            for i, field in enumerate(fields):
-                f = clean_text(field)
-
-                if "權證代號" in f:
-                    code_index = i
-
-                if "權證名稱" in f or "權證簡稱" in f:
-                    name_index = i
-
-            if code_index is not None:
-                for row in data["data"]:
-                    if len(row) <= code_index:
-                        continue
-
-                    code = clean_text(row[code_index])
-                    name = ""
-
-                    if name_index is not None and len(row) > name_index:
-                        name = clean_text(row[name_index])
-
-                    if code:
-                        rows.append({
-                            "權證代號": code,
-                            "權證名稱": name
-                        })
-
-    if not rows:
-        raise ValueError(
-            "行情資料中找不到權證代號欄位或沒有資料。"
-        )
-
-    df = pd.DataFrame(rows)
-    df = df.drop_duplicates(subset=["權證代號"])
-
-    return df
-
-def get_previous_trading_data(target_date):
-    """
-    向前尋找最近一個有權證行情資料的交易日。
-    """
-
-    target = datetime.strptime(target_date, "%Y%m%d").date()
-
-    for offset in range(1, 11):
-        previous = target - timedelta(days=offset)
-        previous_str = previous.strftime("%Y%m%d")
-
-        try:
-            df = get_twse_warrant_codes(previous_str)
-
-            if not df.empty:
-                return previous_str, df
-
-        except Exception:
-            continue
-
-    raise ValueError("找不到指定日期之前的上市權證交易日資料")
-
-def query_twse(target_date):
-    # 指定日資料
-    today_df = get_twse_warrant_codes(target_date)
-
-    # 前一個有資料的交易日
-    previous_date, previous_df = get_previous_trading_data(target_date)
-
-    today_codes = set(today_df["權證代號"].astype(str))
-    previous_codes = set(previous_df["權證代號"].astype(str))
-
-    # 當日首次出現的權證
-    new_codes = today_codes - previous_codes
-
-    result = today_df[
-        today_df["權證代號"].astype(str).isin(new_codes)
-    ].copy()
-
-    result = result[
-        result["權證名稱"].apply(is_taiwan50)
-    ]
-
-    result["市場"] = "上市"
-    result["掛牌日期"] = target_date
-    result["類型"] = result["權證名稱"].apply(
-        lambda x: "認購" if "購" in x else (
-            "認售" if "售" in x else "未辨識"
-        )
-    )
-
-    return result, previous_date, len(today_df), len(new_codes)
-
-# ==========================================
-# 上櫃市場：官方 ListedDate
-# ==========================================
-
-def query_tpex(target_date):
-    url = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue"
-
-    data = request_json(url)
-
-    if not isinstance(data, list):
-        raise ValueError("櫃買中心回傳格式不是資料列表")
-
-    df = pd.DataFrame(data)
-
-    required = ["ListedDate", "Code", "Name"]
-
-    missing = [x for x in required if x not in df.columns]
-
-    if missing:
-        raise ValueError(
-            "櫃買中心缺少必要欄位：" + ", ".join(missing)
-        )
-
-    df["掛牌日期標準化"] = df["ListedDate"].apply(normalize_date)
-
-    result = df[
-        (df["掛牌日期標準化"] == target_date) &
-        (df["Name"].apply(is_taiwan50))
-    ].copy()
-
-    result["市場"] = "上櫃"
-    result["權證代號"] = result["Code"].astype(str)
-    result["權證名稱"] = result["Name"].astype(str)
-    result["掛牌日期"] = target_date
-
-    if "Type" in result.columns:
-        result["類型"] = result["Type"].astype(str)
-    else:
-        result["類型"] = result["權證名稱"].apply(
-            lambda x: "認購" if "購" in x else (
-                "認售" if "售" in x else "未辨識"
-            )
-        )
-
-    return result
-
-# ==========================================
-# 使用者介面
-# ==========================================
-
-selected_date = st.date_input(
-    "選擇正式掛牌日期",
-    value=date.today(),
-    format="YYYY/MM/DD"
+    </style>
+    """,
+    unsafe_allow_html=True
 )
 
-target_date = selected_date.strftime("%Y%m%d")
 
-if st.button("查詢當日新掛牌台灣50權證", type="primary", use_container_width=True):
+# ==========================================
+# 結果欄位
+# ==========================================
 
-    st.divider()
+RESULT_COLUMNS = [
+    "市場",
+    "權證類型",
+    "權證代號",
+    "權證名稱",
+    "發行商",
+    "履約價",
+    "執行比例",
+    "到期日",
+    "正式掛牌日",
+    "標的代號",
+    "標的名稱"
+]
 
-    progress(5, "開始查詢")
 
-    twse_result = pd.DataFrame()
-    tpex_result = pd.DataFrame()
+# ==========================================
+# HTTP Session
+# ==========================================
 
-    twse_error = None
-    tpex_error = None
+def create_session():
 
-    # 上市市場
-    progress(15, "正在讀取證交所上市權證資料")
+    session = requests.Session()
+
+    retry = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=0.7,
+        status_forcelist=[
+            429,
+            500,
+            502,
+            503,
+            504
+        ],
+        allowed_methods=["GET"]
+    )
+
+    adapter = HTTPAdapter(
+        max_retries=retry
+    )
+
+    session.mount(
+        "https://",
+        adapter
+    )
+
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json"
+    })
+
+    return session
+
+
+# ==========================================
+# 讀取 API
+# ==========================================
+
+def fetch_api(url):
+
+    session = create_session()
+
+    response = session.get(
+        url,
+        timeout=(8, 35)
+    )
+
+    response.raise_for_status()
+
+    if not response.content.strip():
+
+        raise ValueError(
+            "API 回傳空內容"
+        )
 
     try:
-        twse_result, previous_date, total_twse, new_twse = query_twse(
-            target_date
-        )
-        progress(45, "上市市場查詢完成")
 
-    except Exception as e:
-        twse_error = str(e)
-        progress(45, "上市市場查詢發生錯誤")
+        data = response.json()
 
-    # 上櫃市場
-    progress(55, "正在讀取櫃買中心上櫃權證資料")
+    except ValueError:
 
-    try:
-        tpex_result = query_tpex(target_date)
-        progress(85, "上櫃市場查詢完成")
-
-    except Exception as e:
-        tpex_error = str(e)
-        progress(85, "上櫃市場查詢發生錯誤")
-
-    # 合併結果
-    all_results = []
-
-    if not twse_result.empty:
-        all_results.append(
-            twse_result[[
-                "市場", "權證代號", "權證名稱", "類型", "掛牌日期"
-            ]]
+        raise ValueError(
+            "API 未回傳有效 JSON"
         )
 
-    if not tpex_result.empty:
-        all_results.append(
-            tpex_result[[
-                "市場", "權證代號", "權證名稱", "類型", "掛牌日期"
-            ]]
-        )
+    if isinstance(data, list):
 
-    if all_results:
-        final_df = pd.concat(
-            all_results,
-            ignore_index=True
-        )
+        rows = data
+
+    elif isinstance(data, dict):
+
+        rows = None
+
+        for key in [
+            "data",
+            "Data",
+            "result",
+            "results"
+        ]:
+
+            if isinstance(
+                data.get(key),
+                list
+            ):
+
+                rows = data[key]
+
+                break
+
     else:
-        final_df = pd.DataFrame(
-            columns=[
-                "市場", "權證代號", "權證名稱", "類型", "掛牌日期"
+
+        rows = None
+
+    if rows is None:
+
+        raise ValueError(
+            "無法辨識 API 資料格式"
+        )
+
+    if not all(
+        isinstance(row, dict)
+        for row in rows
+    ):
+
+        raise ValueError(
+            "API 資料列格式不正確"
+        )
+
+    return rows
+
+
+# ==========================================
+# 欄位名稱標準化
+# ==========================================
+
+def normalize_key(value):
+
+    return re.sub(
+        r"[\\s_\\-/().]+",
+        "",
+        str(value)
+    ).casefold()
+
+
+# ==========================================
+# 安全取得欄位
+# ==========================================
+
+def get_field(row, possible_names):
+
+    lookup = {
+        normalize_key(key): value
+        for key, value in row.items()
+    }
+
+    for name in possible_names:
+
+        value = lookup.get(
+            normalize_key(name)
+        )
+
+        if value is None:
+            continue
+
+        text = str(value).strip()
+
+        if text not in [
+            "",
+            "nan",
+            "None",
+            "null",
+            "--"
+        ]:
+
+            return text
+
+    return None
+
+
+# ==========================================
+# 日期轉換
+# ==========================================
+
+def normalize_date(value):
+
+    if value is None:
+        return None
+
+    text = str(value).strip()
+
+    match = re.fullmatch(
+        r"(\\d{2,4})[-/.](\\d{1,2})[-/.](\\d{1,2})",
+        text
+    )
+
+    if match:
+
+        year, month, day = map(
+            int,
+            match.groups()
+        )
+
+        if year < 1911:
+            year += 1911
+
+    elif re.fullmatch(
+        r"\\d{8}",
+        text
+    ):
+
+        year = int(text[:4])
+        month = int(text[4:6])
+        day = int(text[6:8])
+
+    elif re.fullmatch(
+        r"\\d{7}",
+        text
+    ):
+
+        year = int(text[:3]) + 1911
+        month = int(text[3:5])
+        day = int(text[5:7])
+
+    else:
+
+        return None
+
+    try:
+
+        result = date(
+            year,
+            month,
+            day
+        )
+
+        return result.isoformat()
+
+    except ValueError:
+
+        return None
+
+
+# ==========================================
+# 權證類型
+# ==========================================
+
+def get_warrant_type(value):
+
+    if value is None:
+        return None
+
+    text = str(value).strip().lower()
+
+    call_values = [
+        "認購",
+        "購",
+        "call",
+        "c",
+        "1"
+    ]
+
+    put_values = [
+        "認售",
+        "售",
+        "put",
+        "p",
+        "2"
+    ]
+
+    if text in call_values:
+        return "認購"
+
+    if text in put_values:
+        return "認售"
+
+    if "認購" in text:
+        return "認購"
+
+    if "認售" in text:
+        return "認售"
+
+    if "call" in text:
+        return "認購"
+
+    if "put" in text:
+        return "認售"
+
+    return None
+
+
+# ==========================================
+# 上櫃權證解析
+# ==========================================
+
+def parse_tpex(rows, selected_date):
+
+    if not rows:
+
+        return {
+            "success": False,
+            "confirmed": False,
+            "date_count": None,
+            "results": [],
+            "message": "API 回傳空陣列"
+        }
+
+    all_keys = set()
+
+    for row in rows:
+
+        for key in row.keys():
+
+            all_keys.add(
+                normalize_key(key)
+            )
+
+    # 必須存在正式掛牌日期欄位
+    if normalize_key("ListedDate") not in all_keys:
+
+        return {
+            "success": False,
+            "confirmed": False,
+            "date_count": None,
+            "results": [],
+            "message": (
+                "找不到 ListedDate，"
+                "不可使用 Date 代替"
+            )
+        }
+
+    parsed_dates = []
+
+    for row in rows:
+
+        raw_date = get_field(
+            row,
+            ["ListedDate"]
+        )
+
+        parsed_dates.append(
+            normalize_date(raw_date)
+        )
+
+    # 日期格式必須有效
+    if any(
+        value is None
+        for value in parsed_dates
+    ):
+
+        return {
+            "success": False,
+            "confirmed": False,
+            "date_count": None,
+            "results": [],
+            "message": (
+                "部分 ListedDate 無法解析，"
+                "無法確認資料完整性"
+            )
+        }
+
+    # 正式掛牌日期符合指定日期
+    matched_rows = []
+
+    for row, listed_date in zip(
+        rows,
+        parsed_dates
+    ):
+
+        if listed_date == selected_date:
+
+            matched_rows.append(
+                (row, listed_date)
+            )
+
+    date_count = len(matched_rows)
+
+    results = []
+
+    for row, listed_date in matched_rows:
+
+        name = get_field(
+            row,
+            [
+                "Name",
+                "WarrantName",
+                "權證名稱",
+                "權證簡稱"
             ]
         )
 
-    progress(100, "查詢流程結束")
+        if not name:
+            continue
 
-    st.divider()
+        # 權證名稱必須以台灣50開頭
+        if not name.startswith("台灣50"):
+            continue
 
-    st.subheader(f"查詢日期：{selected_date.strftime('%Y/%m/%d')}")
+        underlying_code = get_field(
+            row,
+            [
+                "UnderlyingStockCode",
+                "UnderlyingCode",
+                "標的代號"
+            ]
+        )
 
+        # 標的必須為0050
+        if underlying_code != "0050":
+            continue
+
+        warrant_type = get_warrant_type(
+            get_field(
+                row,
+                [
+                    "Type",
+                    "WarrantType",
+                    "權證類型"
+                ]
+            )
+        )
+
+        # 必須能確認認購或認售
+        if warrant_type is None:
+            continue
+
+        code = get_field(
+            row,
+            [
+                "Code",
+                "WarrantCode",
+                "權證代號"
+            ]
+        )
+
+        issuer = get_field(
+            row,
+            [
+                "Issuer",
+                "IssuerName",
+                "發行人",
+                "發行商",
+                "發行券商"
+            ]
+        )
+
+        exercise_price = get_field(
+            row,
+            [
+                "LatestExercisePrice",
+                "最新履約價"
+            ]
+        )
+
+        exercise_ratio = get_field(
+            row,
+            [
+                "LatestExerciseRatio",
+                "最新行使比例"
+            ]
+        )
+
+        expiry_date = normalize_date(
+            get_field(
+                row,
+                [
+                    "ExpiryDate",
+                    "到期日"
+                ]
+            )
+        )
+
+        underlying_name = get_field(
+            row,
+            [
+                "UnderlyingStock",
+                "UnderlyingStockName",
+                "標的名稱"
+            ]
+        )
+
+        result = {
+            "市場": "上櫃",
+            "權證類型": warrant_type,
+            "權證代號": code or "未提供",
+            "權證名稱": name,
+            "發行商": issuer or "未提供",
+            "履約價": exercise_price or "未提供",
+            "執行比例": exercise_ratio or "未提供",
+            "到期日": expiry_date or "未提供",
+            "正式掛牌日": listed_date,
+            "標的代號": "0050",
+            "標的名稱": underlying_name or "未提供"
+        }
+
+        results.append(result)
+
+    return {
+        "success": True,
+        "confirmed": True,
+        "date_count": date_count,
+        "results": results,
+        "message": ""
+    }
+
+
+# ==========================================
+# 查詢上櫃市場
+# ==========================================
+
+def query_tpex(selected_date):
+
+    try:
+
+        rows = fetch_api(
+            TPEX_API
+        )
+
+        parsed = parse_tpex(
+            rows,
+            selected_date
+        )
+
+        return {
+            "market": "上櫃",
+            "count": len(rows),
+            "date_count": parsed["date_count"],
+            "confirmed": parsed["confirmed"],
+            "error": (
+                None
+                if parsed["success"]
+                else parsed["message"]
+            ),
+            "results": parsed["results"]
+        }
+
+    except (
+        requests.RequestException,
+        ValueError
+    ) as error:
+
+        return {
+            "market": "上櫃",
+            "count": None,
+            "date_count": None,
+            "confirmed": False,
+            "error": str(error),
+            "results": []
+        }
+
+
+# ==========================================
+# 查詢上市市場
+# ==========================================
+
+def query_twse():
+
+    # 注意：
+    # t187ap37_L 尚未確認包含正式上市日期。
+    #
+    # 因此這裡只檢查 API 是否可取得資料。
+    # 絕不將存量權證當成新掛牌權證。
+
+    try:
+
+        rows = fetch_api(
+            TWSE_API
+        )
+
+        return {
+            "market": "上市",
+            "count": len(rows),
+            "date_count": None,
+            "confirmed": False,
+            "error": None,
+            "results": [],
+            "message": (
+                "目前使用的證交所基本資料 API "
+                "未提供已驗證的正式上市日期。"
+                "上市市場無法確認。"
+            )
+        }
+
+    except (
+        requests.RequestException,
+        ValueError
+    ) as error:
+
+        return {
+            "market": "上市",
+            "count": None,
+            "date_count": None,
+            "confirmed": False,
+            "error": str(error),
+            "results": [],
+            "message": (
+                "證交所 API 查詢失敗"
+            )
+        }
+
+
+# ==========================================
+# 頁面標題
+# ==========================================
+
+st.title(
+    "0050 新掛牌權證查詢器"
+)
+
+st.caption(
+    "依正式掛牌日期查詢台灣50認購／認售權證"
+)
+
+
+# ==========================================
+# 日期選擇
+# ==========================================
+
+selected_date = st.date_input(
+    "查詢日期",
+    value=date.today(),
+    format="YYYY-MM-DD"
+)
+
+
+# ==========================================
+# 查詢按鈕
+# ==========================================
+
+if st.button(
+    "查詢當日新掛牌台灣50權證",
+    type="primary",
+    use_container_width=True
+):
+
+    # 單一進度顯示區
+    progress_text = st.empty()
+
+    progress_bar = st.progress(0)
+
+    def update_progress(
+        percent,
+        message
+    ):
+
+        progress_text.markdown(
+            f"**{percent}%｜{message}**"
+        )
+
+        progress_bar.progress(
+            percent
+        )
+
+    # ======================================
+    # 開始查詢
+    # ======================================
+
+    update_progress(
+        5,
+        "開始查詢"
+    )
+
+    # ======================================
+    # 上市市場
+    # ======================================
+
+    update_progress(
+        15,
+        "正在讀取證交所上市權證資料"
+    )
+
+    twse_status = query_twse()
+
+    update_progress(
+        45,
+        "正在解析上市權證"
+    )
+
+    # ======================================
+    # 上櫃市場
+    # ======================================
+
+    update_progress(
+        60,
+        "正在讀取櫃買中心上櫃權證資料"
+    )
+
+    tpex_status = query_tpex(
+        selected_date.isoformat()
+    )
+
+    update_progress(
+        80,
+        "正在解析上櫃權證"
+    )
+
+    # ======================================
+    # 合併結果
+    # ======================================
+
+    update_progress(
+        95,
+        "正在合併與篩選結果"
+    )
+
+    statuses = [
+        twse_status,
+        tpex_status
+    ]
+
+    all_results = (
+        twse_status["results"]
+        +
+        tpex_status["results"]
+    )
+
+    df = pd.DataFrame(
+        all_results,
+        columns=RESULT_COLUMNS
+    )
+
+    df = df.drop_duplicates(
+        subset=[
+            "市場",
+            "權證代號"
+        ]
+    )
+
+    # 必須兩個市場都確認成功
+    complete = all(
+        status["confirmed"]
+        and status["error"] is None
+        for status in statuses
+    )
+
+    update_progress(
+        100,
+        (
+            "查詢完成"
+            if complete
+            else "查詢結束（資料不完整）"
+        )
+    )
+
+    # ======================================
     # 資料來源狀態
-    st.subheader("資料來源狀態")
+    # ======================================
 
-    if twse_error:
-        st.error("上市市場查詢失敗：" + twse_error)
-    else:
-        st.success(
-            f"上市：成功取得當日行情 {total_twse:,} 筆；"
-            f"與前一交易日比較新增 {new_twse:,} 個代號；"
-            f"符合台灣50名稱 {len(twse_result):,} 筆。"
+    st.subheader(
+        "資料來源狀態"
+    )
+
+    for status in statuses:
+
+        with st.container(
+            border=True
+        ):
+
+            st.markdown(
+                f"### {status['market']}"
+            )
+
+            count = status["count"]
+
+            date_count = status["date_count"]
+
+            st.write(
+                "取得資料筆數：",
+                (
+                    count
+                    if count is not None
+                    else "取得失敗"
+                )
+            )
+
+            st.write(
+                "符合指定日期筆數：",
+                (
+                    date_count
+                    if date_count is not None
+                    else "無法確認"
+                )
+            )
+
+            st.write(
+                "正式掛牌日期：",
+                (
+                    "已確認"
+                    if status["confirmed"]
+                    else "無法確認"
+                )
+            )
+
+            st.write(
+                "API 錯誤：",
+                status["error"] or "無"
+            )
+
+            if status.get("message"):
+
+                st.warning(
+                    status["message"]
+                )
+
+    # ======================================
+    # 完整性檢查
+    # ======================================
+
+    if not complete:
+
+        st.error(
+            "查詢不完整：至少一個市場無法確認"
+            "正式掛牌日期，不能宣稱全市場查詢完成。"
         )
+
+    else:
+
+        st.success(
+            "上市與上櫃市場均已成功確認。"
+        )
+
+    # ======================================
+    # 查詢結果
+    # ======================================
+
+    st.subheader(
+        "查詢結果"
+    )
+
+    total_count = len(df)
+
+    listed_count = int(
+        (df["市場"] == "上市").sum()
+    )
+
+    otc_count = int(
+        (df["市場"] == "上櫃").sum()
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+
+        st.metric(
+            "已確認總數",
+            total_count
+        )
+
+    with col2:
+
+        st.metric(
+            "上市已確認",
+            listed_count
+        )
+
+    with col3:
+
+        st.metric(
+            "上櫃已確認",
+            otc_count
+        )
+
+    # ======================================
+    # 無資料處理
+    # ======================================
+
+    if df.empty:
+
+        if complete:
+
+            st.info(
+                "當日沒有符合條件的權證"
+            )
+
+        else:
+
+            st.warning(
+                "目前沒有可確認的符合資料。"
+                "這不代表當日全市場為0筆。"
+            )
+
+    # ======================================
+    # 顯示資料表
+    # ======================================
+
+    st.dataframe(
+        df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # ======================================
+    # CSV下載
+    # ======================================
+
+    csv_data = df.to_csv(
+        index=False
+    ).encode(
+        "utf-8-sig"
+    )
+
+    st.download_button(
+        label="下載已確認結果 CSV",
+        data=csv_data,
+        file_name=(
+            "0050_new_warrants_"
+            f"{selected_date.isoformat()}.csv"
+        ),
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    if not complete:
+
         st.caption(
-            f"比較日期：{previous_date} → {target_date}"
+            "CSV僅包含已確認資料，"
+            "不代表完整市場清單。"
         )
 
-    if tpex_error:
-        st.error("上櫃市場查詢失敗：" + tpex_error)
-    else:
-        st.success(
-            f"上櫃：成功取得 {len(tpex_result):,} 筆"
-            f"符合指定掛牌日期及台灣50名稱的權證。"
-        )
 
-    if twse_error or tpex_error:
-        st.warning(
-            "至少一個市場無法確認，本次結果不完整，"
-            "不能視為全市場完整查詢。"
-        )
+# ==========================================
+# 官方資料來源說明
+# ==========================================
 
-    st.divider()
+with st.expander(
+    "官方資料來源與限制"
+):
 
-    st.subheader("查詢結果")
+    st.markdown(
+        """
+        ### 上市市場
 
-    if final_df.empty:
-        st.info(
-            "目前沒有取得符合條件的權證，"
-            "或官方來源未能確認資料。請先查看上方資料來源狀態。"
-        )
-    else:
-        st.success(f"找到 {len(final_df)} 檔台灣50新掛牌權證")
+        臺灣證券交易所
 
-        st.dataframe(
-            final_df,
-            use_container_width=True,
-            hide_index=True
-        )
+        https://openapi.twse.com.tw/v1/opendata/t187ap37_L
 
-        csv = final_df.to_csv(
-            index=False,
-            encoding="utf-8-sig"
-        )
+        此API尚未確認具有正式上市日期。
 
-        st.download_button(
-            "下載 CSV",
-            data=csv,
-            file_name=f"0050新掛牌權證_{target_date}.csv",
-            mime="text/csv",
-            use_container_width=True
-        )
+        因此不能直接用來判斷當日新掛牌。
 
-    st.caption(
-        "資料來源：臺灣證券交易所、證券櫃檯買賣中心。"
-        "上市市場以每日行情代號差集辨識新出現權證；"
-        "上櫃市場使用官方 ListedDate 欄位。"
+        ### 上櫃市場
+
+        證券櫃檯買賣中心
+
+        https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue
+
+        使用 ListedDate 欄位進行日期篩選。
+
+        不使用 Date 欄位代替正式掛牌日期。
+
+        ListedDate 的官方定義仍需進一步核實。
+
+        ### 重要限制
+
+        本版本尚未完成上市市場正式掛牌公告的
+        自動化查詢。
+
+        API也未必保留所有歷史已到期權證。
+
+        因此不能保證任意歷史日期的全市場完整性。
+        """
     )
